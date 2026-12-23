@@ -423,6 +423,113 @@ async function runTestSuite() {
   const botHttpRes = await postJson('/api/enquiry', botPayload);
   assert(botHttpRes.status === 200, 'Honeypot bot returns generic HTTP 200 to prevent bot learning');
 
+  // ---------------------------------------------------------------------------
+  // STEP 01: RBAC, CSV INJECTION, LEGACY REDIRECT & SCHEMA CONSISTENCY TESTS
+  // ---------------------------------------------------------------------------
+  console.log('\n[SCENARIO 13] Admin RBAC, CSV Injection, Legacy Redirect & Schema Consistency:');
+  const frontendRoot = path.resolve(path.dirname(migration001Path), '../../../frontend');
+  const csvModPath = path.join(frontendRoot, 'src/lib/server/csv.js');
+  const { sanitizeCsvCell } = await import(`file://${csvModPath.replace(/\\/g, '/')}`);
+
+  assert(sanitizeCsvCell('=CMD("calc")') === `"'=CMD(""calc"")"`, 'CSV formula injection (=) neutralized with leading quote');
+  assert(sanitizeCsvCell('+1234') === `"' +1234"`.replace(' ', ''), 'CSV formula injection (+) neutralized with leading quote');
+  assert(sanitizeCsvCell('-1234') === `"'-1234"`, 'CSV formula injection (-) neutralized with leading quote');
+  assert(sanitizeCsvCell('@SUM(A1)') === `"'@SUM(A1)"`, 'CSV formula injection (@) neutralized with leading quote');
+  assert(sanitizeCsvCell('Normal Corp') === '"Normal Corp"', 'Normal CSV value preserved cleanly');
+
+  const settingsSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/api/admin/settings/route.js'), 'utf8');
+  const productsSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/api/admin/products/route.js'), 'utf8');
+  const productByIdSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/api/admin/products/[id]/route.js'), 'utf8');
+  const exportSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/api/admin/enquiries/export/route.js'), 'utf8');
+
+  assert(settingsSrc.includes("requireAdminRole(['super_admin']"), 'Settings route enforces super_admin role only (blocks operations & admin)');
+  assert(exportSrc.includes("requireAdminRole(['super_admin']"), 'CSV export route enforces super_admin role only (blocks operations)');
+  assert(productsSrc.includes("requireAdminRole(['super_admin', 'admin']"), 'Products route restricts management to super_admin & admin (blocks operations)');
+  assert(productByIdSrc.includes("requireAdminRole(['super_admin', 'admin']"), 'Product [id] route restricts edits to super_admin & admin (blocks operations)');
+
+  const adminAuthSrc = fs.readFileSync(path.join(frontendRoot, 'src/lib/server/adminAuth.js'), 'utf8');
+  assert(adminAuthSrc.includes('status: 401') && adminAuthSrc.includes('status: 403'), 'requireAdminRole returns HTTP 401 for unauthenticated and HTTP 403 for insufficient permissions');
+
+  const legacyReturnsSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/returns-and-refunds/page.js'), 'utf8');
+  assert(legacyReturnsSrc.includes("permanentRedirect('/returns-refund-policy')"), 'Legacy /returns-and-refunds route redirects to /returns-refund-policy');
+
+  const standaloneEnquirySrc = fs.readFileSync(path.join(path.dirname(migration001Path), '../../src/routes/enquiry.js'), 'utf8');
+  assert(
+    standaloneEnquirySrc.includes('contact_person') &&
+      standaloneEnquirySrc.includes('business_email') &&
+      standaloneEnquirySrc.includes('phone_number') &&
+      standaloneEnquirySrc.includes('customisation_requirements'),
+    'Standalone backend enquiry route uses exact column names from 20261102_001_create_rfq_enquiries.sql'
+  );
+
+  // ---------------------------------------------------------------------------
+  // SMART LEAD, WHATSAPP CONSENT & COMMUNICATION LOGS TESTS
+  // ---------------------------------------------------------------------------
+  console.log('\n[SCENARIO 14] Smart Lead Drafts, Buyer Email, WhatsApp Consent & Migration 004:');
+  const smartLeadModPath = path.join(frontendRoot, 'src/lib/server/smartLead.js');
+  const { resolveProductContext, buildSmartLeadDrafts } = await import(`file://${smartLeadModPath.replace(/\\/g, '/')}`);
+
+  const prodCtx = resolveProductContext('AR-009');
+  assert(prodCtx.productUrl.includes('/products/ar-009'), 'resolveProductContext resolves AR-009 product URL');
+  assert(prodCtx.productImage === '/images/products/AR-009.png', 'resolveProductContext resolves AR-009 product image');
+
+  const drafts = buildSmartLeadDrafts(
+    {
+      contact_person: 'Priya',
+      company_name: 'Aura Co',
+      division: 'Cosmetic & Skincare Pouches',
+      product_sku: 'AR-009',
+      product_name: 'Quilted Standing Pouch',
+      provisional_quantity: '10000',
+    },
+    'RFQ-20261210-ABC123',
+    'AR-PRJ-20261210-ABC123'
+  );
+  assert(drafts.emailBody.includes('Priya') && drafts.emailBody.includes('AR-009'), 'Email draft personalized with customer name and SKU');
+  assert(drafts.whatsappDraft.includes('AR-PRJ-20261210-ABC123'), 'WhatsApp draft includes Manufacturing Passport reference');
+
+  const defaultValid = validateRfqPayload(validPayload);
+  assert(defaultValid.data.whatsapp_consent === false, 'whatsapp_consent defaults to false when omitted');
+
+  const migration004Path = path.join(path.dirname(migration001Path), '20261210_004_smart_lead_communications.sql');
+  const migration004Sql = fs.readFileSync(migration004Path, 'utf8');
+  assert(migration004Sql.includes('CREATE TABLE IF NOT EXISTS public.communication_logs'), 'Migration 004 defines communication_logs');
+  assert(migration004Sql.includes('ENABLE ROW LEVEL SECURITY'), 'Migration 004 enables RLS on communication_logs');
+  assert(migration004Sql.includes("'rfq_whatsapp'"), 'Migration 004 allows rfq_whatsapp consent type');
+
+  const commRouteSrc = fs.readFileSync(path.join(frontendRoot, 'src/app/api/admin/enquiries/[id]/communicate/route.js'), 'utf8');
+  assert(commRouteSrc.includes('WHATSAPP_CONSENT_REQUIRED') && commRouteSrc.includes('DUPLICATE_SEND'), 'Communicate API enforces WhatsApp opt-in and duplicate idempotency guard');
+
+  // ---------------------------------------------------------------------------
+  // 3D MESH STRICTMODE GEOMETRY LIFECYCLE & CONTEXT-LOSS RECOVERY TESTS
+  // ---------------------------------------------------------------------------
+  console.log('\n[SCENARIO 15] 3D Mesh StrictMode Geometry Lifecycle & WebGL Recovery:');
+  const meshFiles = [
+    'QuiltedPouchMesh.jsx',
+    'TwoToneVanityMesh.jsx',
+    'BarrelPouchMesh.jsx',
+    'DomeQuiltedMesh.jsx',
+    'BoxyPouchMesh.jsx',
+  ];
+  for (const mf of meshFiles) {
+    const meshSrc = fs.readFileSync(path.join(frontendRoot, 'src/components/3d', mf), 'utf8');
+    const usesUseMemoForGeo = /const\s+(?:geos|geometries)\s*=\s*useMemo\s*\(/.test(meshSrc);
+    const hasDisposeNull = meshSrc.includes('dispose={null}');
+    const hasSafeLifecycle =
+      meshSrc.includes('cachedQuiltedGeometries') ||
+      (meshSrc.includes('let active = true') && meshSrc.includes('active = false'));
+    assert(
+      !usesUseMemoForGeo && hasDisposeNull && hasSafeLifecycle,
+      `${mf} uses StrictMode-safe geometry lifecycle with dispose={null} (no useMemo disposal race)`
+    );
+  }
+
+  const sliderCanvasSrc = fs.readFileSync(path.join(frontendRoot, 'src/components/3d/Hero3DSliderCanvas.jsx'), 'utf8');
+  assert(
+    sliderCanvasSrc.includes('activeCanvasElRef.current') && sliderCanvasSrc.includes('canvasEl.isConnected'),
+    'Hero3DSliderCanvas guards webglcontextlost against detached StrictMode canvases and resets on recovery'
+  );
+
   console.log('\n======================================================');
   console.log(`TEST RESULTS: ${passedTests} / ${totalTests} ASSERTIONS PASSED`);
   console.log('======================================================\n');

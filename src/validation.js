@@ -170,8 +170,9 @@ export function validateRfqPayload(body) {
     errors.privacy_consent = 'Consent to the Privacy Policy is mandatory for processing quotation inquiries.';
   }
 
-  // 11. Marketing Consent (Optional)
+  // 11. Marketing & Optional WhatsApp Consent (Separate, Optional, Unchecked by Default)
   const marketingConsent = body.marketing_consent === true || body.marketing_consent === 'true';
+  const whatsappConsent = body.whatsapp_consent === true || body.whatsapp_consent === 'true';
 
   if (Object.keys(errors).length > 0) {
     return { valid: false, errors };
@@ -193,6 +194,7 @@ export function validateRfqPayload(body) {
       privacy_consent_at: new Date().toISOString(),
       privacy_policy_version: CURRENT_PRIVACY_POLICY_VERSION,
       marketing_consent: marketingConsent,
+      whatsapp_consent: whatsappConsent,
     },
   };
 }

@@ -158,28 +158,31 @@ export async function handleEnquiryRequest(req, res, parsedBody = null) {
       return;
     }
 
-    const { sanitized } = validation;
+    const rfqData = validation.data;
     const referenceNumber = generateReferenceNumber();
 
-    // 7. Supabase Database Persistence
+    // 7. Supabase Database Persistence (aligned with 20261102_001_create_rfq_enquiries.sql)
     const supabase = getSupabaseServiceClient();
     let dbRecordId = null;
 
     if (supabase) {
       const dbPayload = {
         reference_number: referenceNumber,
-        company_name: sanitized.company_name,
-        contact_name: sanitized.contact_name,
-        email: sanitized.email,
-        phone: sanitized.phone,
-        product_sku: sanitized.product_sku,
-        product_name: sanitized.product_name,
-        provisional_quantity: sanitized.provisional_quantity,
-        custom_quantity: sanitized.custom_quantity || null,
-        technical_notes: sanitized.technical_notes || null,
-        marketing_opt_in: sanitized.marketing_opt_in,
-        privacy_policy_version: sanitized.privacy_policy_version,
-        status: 'draft_received',
+        company_name: rfqData.company_name,
+        contact_person: rfqData.contact_person,
+        business_email: rfqData.business_email,
+        phone_number: rfqData.phone_number,
+        product_sku: rfqData.product_sku,
+        product_name: rfqData.product_name,
+        product_category: rfqData.product_category,
+        provisional_quantity: rfqData.provisional_quantity,
+        custom_quantity: rfqData.custom_quantity || null,
+        customisation_requirements: rfqData.customisation_requirements || null,
+        privacy_consent_at: rfqData.privacy_consent_at,
+        privacy_policy_version: rfqData.privacy_policy_version,
+        marketing_consent: rfqData.marketing_consent,
+        email_status: 'pending',
+        status: 'submitted',
       };
 
       const { data: inserted, error: dbError } = await supabase
@@ -198,7 +201,7 @@ export async function handleEnquiryRequest(req, res, parsedBody = null) {
     // 8. Transactional Email Notification
     sendRfqNotificationEmail(
       {
-        ...sanitized,
+        ...rfqData,
         db_id: dbRecordId,
       },
       referenceNumber
@@ -212,8 +215,8 @@ export async function handleEnquiryRequest(req, res, parsedBody = null) {
       success: true,
       reference: referenceNumber,
       message: 'Quotation request recorded for engineering review. Physical counter-sampling scheduled on commercial inquiry.',
-      sku: sanitized.product_sku,
-      productName: sanitized.product_name,
+      sku: rfqData.product_sku,
+      productName: rfqData.product_name,
     }));
   } catch (err) {
     console.error('[UNHANDLED_RFQ_ERROR]:', err);
