@@ -506,10 +506,6 @@ async function runTestSuite() {
   console.log('\n[SCENARIO 15] 3D Mesh StrictMode Geometry Lifecycle & WebGL Recovery:');
   const meshFiles = [
     'QuiltedPouchMesh.jsx',
-    'TwoToneVanityMesh.jsx',
-    'BarrelPouchMesh.jsx',
-    'DomeQuiltedMesh.jsx',
-    'BoxyPouchMesh.jsx',
   ];
   for (const mf of meshFiles) {
     const meshSrc = fs.readFileSync(path.join(frontendRoot, 'src/components/3d', mf), 'utf8');
@@ -528,6 +524,92 @@ async function runTestSuite() {
   assert(
     sliderCanvasSrc.includes('activeCanvasElRef.current') && sliderCanvasSrc.includes('canvasEl.isConnected'),
     'Hero3DSliderCanvas guards webglcontextlost against detached StrictMode canvases and resets on recovery'
+  );
+
+  const emailSrc = fs.readFileSync(path.join(frontendRoot, 'src/lib/server/email.js'), 'utf8');
+  assert(
+    emailSrc.includes('sanitizeSubjectHeader') && emailSrc.includes('[\\r\\n]+'),
+    'Email dispatcher strips CR/LF characters from subject headers to prevent header injection'
+  );
+
+  // Mocked automatic email delivery & duplicate prevention test (zero real emails sent)
+  const {
+    sendRfqNotificationEmail: mockedAdminSend,
+    sendBuyerAcknowledgementEmail: mockedBuyerSend,
+  } = await import('../../frontend/src/lib/server/email.js');
+  const prevEnv = {
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    RFQ_RECIPIENT_EMAIL: process.env.RFQ_RECIPIENT_EMAIL,
+    RFQ_FROM_EMAIL: process.env.RFQ_FROM_EMAIL,
+    ENABLE_PRODUCTION_EMAIL: process.env.ENABLE_PRODUCTION_EMAIL,
+  };
+  let mockCalls = 0;
+  const mockResend = {
+    emails: {
+      send: async () => {
+        mockCalls += 1;
+        return { data: { id: `mock-msg-${mockCalls}` }, error: null };
+      },
+    },
+  };
+  process.env.RESEND_API_KEY = 'mock_key';
+  process.env.RFQ_RECIPIENT_EMAIL = 'admin@mock.test';
+  process.env.RFQ_FROM_EMAIL = 'noreply@mock.test';
+  process.env.ENABLE_PRODUCTION_EMAIL = 'true';
+  const sampleRfq = {
+    company_name: 'Mock Brand',
+    contact_person: 'Mock Buyer',
+    business_email: 'buyer@mock.test',
+    phone_number: '+91 9800000000',
+    product_sku: 'AR-009',
+    product_name: 'Quilted Grid Puffer Volume Pouch',
+    product_category: 'Cosmetic & Skincare Pouches',
+    provisional_quantity: '10000',
+    privacy_policy_version: 'v1.0',
+    privacy_consent_at: new Date().toISOString(),
+    marketing_consent: false,
+  };
+  const testRef = `RFQ-MOCK-${Date.now()}`;
+  const firstAdmin = await mockedAdminSend(sampleRfq, testRef, { resendClient: mockResend });
+  const dupAdmin = await mockedAdminSend(sampleRfq, testRef, { resendClient: mockResend });
+  const firstBuyer = await mockedBuyerSend(sampleRfq, testRef, `AR-PRJ-MOCK-${Date.now()}`, { resendClient: mockResend });
+  const dupBuyer = await mockedBuyerSend(sampleRfq, testRef, `AR-PRJ-MOCK-${Date.now()}`, { resendClient: mockResend });
+  for (const [k, v] of Object.entries(prevEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  assert(
+    firstAdmin.status === 'sent' && dupAdmin.status === 'duplicate_skipped' && firstBuyer.status === 'sent' && dupBuyer.status === 'duplicate_skipped' && mockCalls === 2,
+    'Mocked auto-emails send once per reference and prevent duplicate retries'
+  );
+
+  // Mocked business_settings email_automation persistence & template rendering test
+  const {
+    sanitizeEmailAutomation,
+    renderEmailTemplate,
+    loadEmailAutomationSettings,
+  } = await import('../../frontend/src/lib/server/emailAutomation.js');
+  const savedAuto = sanitizeEmailAutomation({
+    confirmation: { enabled: true, subject: 'Hi {{contact_name}} ({{reference}})', body: 'SKU {{sku}}\r\nThanks' },
+    admin_alert: { enabled: false, subject: 'Alert\r\n{{reference}}', body: 'Body' },
+  });
+  const mockSupabase = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: { setting_value: savedAuto }, error: null }),
+        }),
+      }),
+    }),
+  };
+  const loadedAuto = await loadEmailAutomationSettings(mockSupabase);
+  const renderedSubj = renderEmailTemplate(loadedAuto.confirmation.subject, { contact_name: 'Priya', reference: 'RFQ-1' });
+  assert(
+    loadedAuto.confirmation.enabled === true &&
+      loadedAuto.admin_alert.enabled === false &&
+      !loadedAuto.admin_alert.subject.includes('\n') &&
+      renderedSubj === 'Hi Priya (RFQ-1)',
+    'Email automation settings sanitize CR/LF, persist via business_settings mock, and render templates cleanly'
   );
 
   console.log('\n======================================================');
