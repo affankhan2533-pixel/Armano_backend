@@ -1,39 +1,49 @@
-import { products } from './data/products.js';
+import { products as seedProducts } from './data/products.js';
 
-/**
- * Server-Side RFQ Schema Validation & Sanitization
- * Enforces strict boundaries, type verification, and catalogue resolution.
- */
-
-// Email RFC 5322 simplified pattern
-const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
-
-// Phone: allows +, digits, spaces, hyphens, brackets, min 7 digits, max 25 chars
+const EMAIL_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 const PHONE_REGEX = /^[+]?[(]?[0-9]{1,4}[)]?[-\s./0-9]{6,20}$/;
-
+const SKU_REGEX = /^[A-Z0-9][A-Z0-9-]{1,48}$/;
 const VALID_QUANTITY_TIERS = ['10000', '20000', '50000', 'custom'];
 
 export const CURRENT_PRIVACY_POLICY_VERSION = 'v1.0-pending-legal';
 
-/**
- * Sanitize string by stripping dangerous control characters and trimming
- * @param {any} val - Input value
- * @param {number} maxLen - Maximum allowed length
- * @returns {string} Sanitized string
- */
+export const VALID_ENQUIRY_STATUSES = [
+  'new',
+  'reviewing',
+  'contacted',
+  'qualified',
+  'quotation_sent',
+  'negotiation',
+  'converted',
+  'closed',
+  'spam',
+];
+export const VALID_SAMPLE_STATUSES = [
+  'pending',
+  'in_sampling',
+  'sent',
+  'approved',
+  'revision_requested',
+];
+export const VALID_QUOTATION_STATUSES = [
+  'pending',
+  'drafting',
+  'sent',
+  'negotiation',
+  'approved',
+  'declined',
+];
+export const VALID_ADMIN_ROLES = ['super_admin', 'admin', 'operations'];
+
 export function sanitizeString(val, maxLen = 200) {
   if (typeof val !== 'string') return '';
   return val
-    .replace(/[\u0000-\u0008\u000B-\u000C\u000E-\u001F\u007F]/g, '') // remove ASCII control characters
+    .replace(/[\u0000-\u0008\u000B-\u000C\u000E-\u001F\u007F]/g, '')
     .trim()
     .slice(0, maxLen);
 }
 
-/**
- * Escape HTML characters to prevent XSS in email and reporting views
- * @param {string} str - Raw string
- * @returns {string} Escaped string
- */
 export function escapeHtml(str) {
   if (typeof str !== 'string') return '';
   return str
@@ -45,25 +55,62 @@ export function escapeHtml(str) {
 }
 
 /**
- * Validate incoming RFQ request payload
- * @param {object} body - Parsed JSON body
- * @returns {{ valid: boolean, errors?: object, data?: object }}
+ * Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) and quote per RFC 4180.
  */
-export function validateRfqPayload(body) {
+export function escapeCsvCell(val) {
+  let str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+export function isSafeImagePath(val) {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 500) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function isValidSku(sku) {
+  return typeof sku === 'string' && SKU_REGEX.test(sku.trim().toUpperCase());
+}
+
+export function isValidEmail(email) {
+  return typeof email === 'string' && EMAIL_REGEX.test(email.trim().toLowerCase());
+}
+
+export function isValidIdParam(id) {
+  if (typeof id !== 'string') return false;
+  const trimmed = id.trim();
+  return /^[a-fA-F0-9]{24}$/.test(trimmed) || /^[0-9a-fA-F-]{36}$/.test(trimmed) || /^[a-zA-Z0-9_-]{8,64}$/.test(trimmed);
+}
+
+/**
+ * Validate incoming RFQ request payload.
+ * @param {object} body - Parsed JSON body
+ * @param {Array|null} catalogueProducts - Optional authoritative product list from MongoDB
+ */
+export function validateRfqPayload(body, catalogueProducts = null) {
   const errors = {};
 
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return { valid: false, errors: { _general: 'Invalid request payload format.' } };
   }
 
-  // 1. Honeypot Check (Spam Trap)
-  // Field 'website' or '_hp_confirm' should remain untouched by human users
+  // 1. Honeypot Check
   const honeypot = body.website || body._hp_confirm;
   if (honeypot && String(honeypot).trim() !== '') {
     return {
       valid: false,
       isBot: true,
-      errors: { _general: 'Request rejected by security filter.' }
+      errors: { _general: 'Request rejected by security filter.' },
     };
   }
 
@@ -112,10 +159,10 @@ export function validateRfqPayload(body) {
     }
   }
 
-  // 6. Product SKU & Server-Side Catalogue Resolution
-  // We NEVER trust product_name from client. We resolve it from src/data/products.js!
+  // 6. Product SKU & Authoritative Catalogue Resolution
   const rawSku = body.product_sku;
   let resolvedProduct = null;
+  const activeCatalogue = Array.isArray(catalogueProducts) ? catalogueProducts : seedProducts;
 
   if (!rawSku || typeof rawSku !== 'string') {
     errors.product_sku = 'Target product SKU or silhouette selection is required.';
@@ -128,15 +175,17 @@ export function validateRfqPayload(body) {
         category: 'Bespoke OEM Service',
       };
     } else {
-      const match = products.find((p) => p.sku.toUpperCase() === sku);
+      const match = activeCatalogue.find(
+        (p) => (p.sku || '').toUpperCase() === sku && p.is_published !== false
+      );
       if (match) {
         resolvedProduct = {
           sku: match.sku,
-          name: match.workingName || match.name || match.title,
-          category: match.categoryName || 'Cosmetic & Skincare Pouches',
+          name: match.workingName || match.working_name || match.name || match.title,
+          category: match.categoryName || match.category_name || 'Cosmetic & Skincare Pouches',
         };
       } else {
-        errors.product_sku = `The selected SKU "${escapeHtml(rawSku)}" is not recognized in our master catalogue.`;
+        errors.product_sku = `The selected SKU "${escapeHtml(rawSku)}" is not recognized in our active catalogue.`;
       }
     }
   }
@@ -147,9 +196,9 @@ export function validateRfqPayload(body) {
     errors.provisional_quantity = 'Please select a provisional order scale (10,000, 20,000, 50,000, or Custom).';
   }
 
-  // 8. Custom Quantity (if scale === 'custom')
+  // 8. Custom Quantity
   let customQuantity = null;
-  if (rawScale === 'custom') {
+  if (String(rawScale) === 'custom') {
     const rawCustom = body.custom_quantity;
     if (!rawCustom || typeof rawCustom !== 'string' || sanitizeString(rawCustom, 50).length === 0) {
       errors.custom_quantity = 'Please specify your projected batch quantity or programme scope.';
@@ -162,10 +211,10 @@ export function validateRfqPayload(body) {
   const rawNotes = body.customisation_requirements;
   let notes = null;
   if (rawNotes && typeof rawNotes === 'string') {
-    notes = sanitizeString(rawNotes, 2000);
+    notes = sanitizeString(rawNotes, 2000) || null;
   }
 
-  // 10. Privacy Policy Consent (Mandatory under DPDP Act 2023)
+  // 10. Privacy Policy Consent
   if (body.privacy_consent !== true && body.privacy_consent !== 'true') {
     errors.privacy_consent = 'Consent to the Privacy Policy is mandatory for processing quotation inquiries.';
   }
@@ -191,6 +240,12 @@ export function validateRfqPayload(body) {
       provisional_quantity: String(rawScale),
       custom_quantity: customQuantity,
       customisation_requirements: notes,
+      division: sanitizeString(body.division || resolvedProduct.category, 100),
+      material_preference: sanitizeString(body.material_preference || '', 150),
+      dimensions: sanitizeString(body.dimensions || '', 150),
+      colour_preference: sanitizeString(body.colour_preference || '', 100),
+      branding_requirements: sanitizeString(body.branding_requirements || '', 200),
+      hardware_closure: sanitizeString(body.hardware_closure || '', 150),
       privacy_consent_at: new Date().toISOString(),
       privacy_policy_version: CURRENT_PRIVACY_POLICY_VERSION,
       marketing_consent: marketingConsent,

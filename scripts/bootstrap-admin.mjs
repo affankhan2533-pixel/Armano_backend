@@ -1,19 +1,19 @@
 #!/usr/bin/env node
 /**
- * ARMANO Secure Initial Administrator Bootstrap Script
+ * ARMANO Secure Initial Administrator Bootstrap Script (MongoDB)
  * Usage:
- *   node backend/scripts/bootstrap-admin.mjs --email owner@armanobags.com --name "Rehan" --password "YourStrongPassword123!" --role super_admin
- *
- * Security Rules:
- * - No default universal password.
- * - Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in environment (or backend/.env.local).
- * - Hashes password using Node crypto.scryptSync with random 16-byte salt.
+ *   node scripts/bootstrap-admin.mjs --email owner@armanobags.com --name "Rehan" --password "YourStrongPassword123!" --role super_admin
  */
 
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { createClient } from '@supabase/supabase-js';
+import { fileURLToPath } from 'url';
+import { closeMongoClient, getMongoDb } from '../src/db/mongodb.js';
+import { VALID_ADMIN_ROLES } from '../src/validation.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BACKEND_ROOT = path.resolve(__dirname, '..');
 
 function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return;
@@ -26,8 +26,9 @@ function loadEnvFile(filePath) {
   }
 }
 
-loadEnvFile(path.resolve(process.cwd(), 'backend/.env.local'));
-loadEnvFile(path.resolve(process.cwd(), 'frontend/.env.local'));
+loadEnvFile(path.join(BACKEND_ROOT, '.env.local'));
+loadEnvFile(path.join(BACKEND_ROOT, '.env'));
+loadEnvFile(path.resolve(BACKEND_ROOT, '../Armano_Frontend/.env.local'));
 
 const args = process.argv.slice(2);
 const getArg = (flag) => {
@@ -40,47 +41,50 @@ const fullName = (getArg('--name') || '').trim();
 const password = getArg('--password') || '';
 const role = getArg('--role') || 'super_admin';
 
-if (!email || !fullName || password.length < 12) {
-  console.error('Usage: node backend/scripts/bootstrap-admin.mjs --email <email> --name "<full_name>" --password "<min 12 chars>" [--role super_admin|admin|operations]');
+if (!email || !fullName || password.length < 12 || !VALID_ADMIN_ROLES.includes(role)) {
+  console.error(
+    'Usage: node scripts/bootstrap-admin.mjs --email <email> --name "<full_name>" --password "<min 12 chars>" [--role super_admin|admin|operations]'
+  );
   process.exit(1);
 }
 
-const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-const serviceKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!supabaseUrl || !serviceKey) {
-  console.error('Error: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.');
+if (!process.env.MONGODB_URI) {
+  console.error('Error: MONGODB_URI must be configured in environment or .env.local.');
   process.exit(1);
 }
 
 const salt = crypto.randomBytes(16).toString('hex');
 const derived = crypto.scryptSync(password, salt, 64).toString('hex');
 const passwordHash = `scrypt$${salt}$${derived}`;
+const nowIso = new Date().toISOString();
 
-const supabase = createClient(supabaseUrl, serviceKey, {
-  auth: { persistSession: false, autoRefreshToken: false },
-});
-
-const { data, error } = await supabase
-  .from('admins')
-  .upsert(
+try {
+  const db = await getMongoDb();
+  const result = await db.collection('admins').findOneAndUpdate(
+    { email },
     {
-      email,
-      full_name: fullName,
-      password_hash: passwordHash,
-      role,
-      is_active: true,
-      failed_attempts: 0,
-      locked_until: null,
+      $set: {
+        email,
+        full_name: fullName,
+        password_hash: passwordHash,
+        role,
+        is_active: true,
+        failed_attempts: 0,
+        locked_until: null,
+        updated_at: nowIso,
+      },
+      $setOnInsert: {
+        id: crypto.randomUUID(),
+        last_login_at: null,
+        created_at: nowIso,
+      },
     },
-    { onConflict: 'email' }
-  )
-  .select('id, email, full_name, role')
-  .single();
-
-if (error) {
-  console.error('Failed to bootstrap administrator:', error.message);
-  process.exit(1);
+    { upsert: true, returnDocument: 'after', projection: { password_hash: 0, _id: 0 } }
+  );
+  console.log('✓ Administrator provisioned successfully in MongoDB:', result);
+} catch (err) {
+  console.error('Failed to bootstrap administrator:', err.message);
+  process.exitCode = 1;
+} finally {
+  await closeMongoClient();
 }
-
-console.log('✓ Administrator provisioned successfully:', data);

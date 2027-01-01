@@ -1,49 +1,49 @@
-/**
- * Cloudflare Turnstile Server Verification Module
- * Validates browser challenge tokens to prevent automated bot form flooding.
- */
+import { getEnvConfig } from './config/env.js';
 
 const CLOUDFLARE_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const TURNSTILE_TIMEOUT_MS = 5000;
 
 /**
- * Verify Turnstile token with Cloudflare's API
- * @param {string} token - Client response token
- * @param {string} clientIp - Client IP address (optional)
- * @returns {Promise<{ success: boolean, error?: string, simulated?: boolean }>}
+ * Verify Cloudflare Turnstile token server-side.
+ * Fails closed in production: test bypass tokens are strictly disallowed when NODE_ENV === 'production'.
  */
 export async function verifyTurnstileToken(token, clientIp = '') {
-  const secretKey = process.env.TURNSTILE_SECRET_KEY;
+  const { isProd, turnstileSecretKey, allowTestTurnstile } = getEnvConfig();
 
-  // Cloudflare Official Test Key conventions:
-  // Secret: 1x0000000000000000000000000000000AA (always passes)
-  // Secret: 2x0000000000000000000000000000000AA (always fails)
-  // Token: XXX.DUMMY.TOKEN.XXX or 1x0000000000000000000000000000000AA
-  if (token === 'TEST_PASS_TOKEN' || token === '1x0000000000000000000000000000000AA') {
-    return { success: true, simulated: true };
+  if (allowTestTurnstile) {
+    if (token === 'TEST_PASS_TOKEN' || token === '1x0000000000000000000000000000000AA') {
+      return { success: true, simulated: true };
+    }
+    if (token === 'TEST_FAIL_TOKEN' || token === '2x0000000000000000000000000000000AA') {
+      return { success: false, error: 'Invalid security verification token.' };
+    }
   }
 
-  if (token === 'TEST_FAIL_TOKEN' || token === '2x0000000000000000000000000000000AA') {
-    return { success: false, error: 'Invalid security verification token.' };
-  }
-
-  // If Turnstile secret key is not configured in environment (Development / Initial Setup Mode)
-  if (!secretKey) {
-    // When no secret is provided, log development warning and do not block development testing
+  if (!turnstileSecretKey) {
+    if (isProd) {
+      return {
+        success: false,
+        error: 'Security verification service is not configured on the server.',
+      };
+    }
     return {
       success: true,
       simulated: true,
-      warning: 'TURNSTILE_SECRET_KEY is not configured. Security verification simulated in development.'
+      warning: 'TURNSTILE_SECRET_KEY is not configured. Security verification simulated in development.',
     };
   }
 
-  // Token is mandatory when secretKey is configured
   if (!token || typeof token !== 'string' || token.trim() === '') {
     return { success: false, error: 'Turnstile verification token is missing.' };
   }
 
+  if (isProd && (token === 'TEST_PASS_TOKEN' || token === '1x0000000000000000000000000000000AA')) {
+    return { success: false, error: 'Test security verification tokens are rejected in production.' };
+  }
+
   try {
     const formData = new URLSearchParams();
-    formData.append('secret', secretKey);
+    formData.append('secret', turnstileSecretKey);
     formData.append('response', token);
     if (clientIp) {
       formData.append('remoteip', clientIp);
@@ -55,6 +55,7 @@ export async function verifyTurnstileToken(token, clientIp = '') {
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
+      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -62,15 +63,14 @@ export async function verifyTurnstileToken(token, clientIp = '') {
     }
 
     const data = await res.json();
-
     if (data.success) {
       return { success: true };
-    } else {
-      const errorCodes = Array.isArray(data['error-codes']) ? data['error-codes'].join(', ') : 'Verification rejected';
-      return { success: false, error: `Security check failed (${errorCodes}).` };
     }
+
+    const errorCodes = Array.isArray(data['error-codes']) ? data['error-codes'].join(', ') : 'Verification rejected';
+    return { success: false, error: `Security check failed (${errorCodes}).` };
   } catch (err) {
-    console.error('[TURNSTILE_ERROR] Network error during Cloudflare verification:', err.message);
-    return { success: false, error: 'Unable to verify security challenge due to a network error.' };
+    console.error('[TURNSTILE_ERROR] Verification request error:', err.message);
+    return { success: false, error: 'Unable to verify security challenge due to a network or timeout error.' };
   }
 }

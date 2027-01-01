@@ -1,65 +1,92 @@
 /* eslint-disable no-console */
 import http from 'http';
+import { getEnvConfig } from './config/env.js';
+import { closeMongoClient } from './db/mongodb.js';
 import { handleEnquiryRequest } from './routes/enquiry.js';
-import { checkSupabaseHealth } from './supabase.js';
+import {
+  handleAnalytics,
+  handleConsent,
+  handleHealth,
+  handlePublicCategories,
+  handlePublicProducts,
+} from './routes/public.js';
+import { handleAdminRequest } from './routes/admin.js';
+import { sendJson } from './http/utils.js';
 
-const PORT = process.env.PORT || 5000;
+export function createBackendServer() {
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
-const server = http.createServer(async (req, res) => {
-  // Global CORS Headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    if (req.method === 'OPTIONS') {
+      sendJson(req, res, 204, '');
+      return;
+    }
 
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname === '/api/health') {
+      await handleHealth(req, res);
+      return;
+    }
 
-  // Pre-flight check
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
+    if (url.pathname === '/api/products') {
+      await handlePublicProducts(req, res, url);
+      return;
+    }
 
-  // Route: /api/health
-  if (url.pathname === '/api/health') {
-    const dbHealth = await checkSupabaseHealth();
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      status: 'ok',
-      service: 'armano-b2b-backend',
-      timestamp: new Date().toISOString(),
-      database: dbHealth,
-    }));
-    return;
-  }
+    if (url.pathname === '/api/categories') {
+      await handlePublicCategories(req, res);
+      return;
+    }
 
-  // Route: /api/enquiry
-  if (url.pathname === '/api/enquiry') {
-    await handleEnquiryRequest(req, res);
-    return;
-  }
+    if (url.pathname === '/api/analytics') {
+      await handleAnalytics(req, res);
+      return;
+    }
 
-  // 404 Fallback
-  res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({
-    success: false,
-    error: 'Endpoint not found on ARMANO Backend Server.',
-    code: 'NOT_FOUND',
-  }));
-});
+    if (url.pathname === '/api/consent') {
+      await handleConsent(req, res);
+      return;
+    }
 
-server.listen(PORT, () => {
-  console.log(`✓ ARMANO Backend Server listening on http://localhost:${PORT}`);
-  console.log(`  - Health Check: http://localhost:${PORT}/api/health`);
-  console.log(`  - RFQ Enquiry Endpoint: http://localhost:${PORT}/api/enquiry`);
-});
+    if (url.pathname === '/api/enquiry') {
+      await handleEnquiryRequest(req, res);
+      return;
+    }
 
-process.on('SIGTERM', () => {
-  console.log('Shutting down ARMANO Backend Server...');
-  server.close(() => process.exit(0));
-});
+    if (url.pathname.startsWith('/api/admin/')) {
+      const handled = await handleAdminRequest(req, res, url);
+      if (handled) return;
+    }
 
-process.on('SIGINT', () => {
-  console.log('Shutting down ARMANO Backend Server...');
-  server.close(() => process.exit(0));
-});
+    sendJson(req, res, 404, {
+      success: false,
+      error: 'Endpoint not found on ARMANO Backend Server.',
+      code: 'NOT_FOUND',
+    });
+  });
+}
+
+// Start listener when executed directly as entrypoint
+const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
+if (isMain) {
+  const { port } = getEnvConfig();
+  const server = createBackendServer();
+
+  server.listen(port, () => {
+    console.log(`✓ ARMANO MongoDB Backend Server listening on http://localhost:${port}`);
+    console.log(`  - Health Check: http://localhost:${port}/api/health`);
+    console.log(`  - Public Catalogue: http://localhost:${port}/api/products`);
+    console.log(`  - RFQ Enquiry Endpoint: http://localhost:${port}/api/enquiry`);
+    console.log(`  - Admin API Base: http://localhost:${port}/api/admin/*`);
+  });
+
+  const shutdown = async () => {
+    console.log('Shutting down ARMANO Backend Server...');
+    server.close(async () => {
+      await closeMongoClient();
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
